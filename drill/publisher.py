@@ -8,10 +8,19 @@ SIGCONT（恢复）、SIGKILL（中断），从而让演练接近真实的旧进
       → lease_check（第一次 fencing）
       → staging（unlink 旧暂存 → 新建 staging.json → 写一半 → 【暂停点1】）
       → switch_pending（暂存完整，【暂停点2：切换已发起但未生效】）
-      → commit（SQLite 事务：幂等回执 + fencing + 版本/回执落盘）
-      → os.replace 原子切换 current.json（生效）
-      → 【暂停点3：生效但回执未返回】
+      → 切换临界区（持有 SQLite IMMEDIATE 写锁 + 跨进程 flock）：
+          幂等回执 → 最终 fencing → 分配下一版 → 校验/重建“属于本单”的
+          暂存 inode/正文 → os.replace 原子切换 → 同事务写版本与回执 → COMMIT
+      → 【暂停点3：已生效但未回包】
       → done
+
+防串单要点：
+* 每单记录自己打开的 staging.json inode；切换前若发现该名字已被别的
+  发布 unlink/重建（inode 不符或正文不是本单的提交内容），就在 flock
+  临界区内用本单正文重建，绝不 os.replace 别人的暂存；
+* 版本号分配、文件切换、回执落库在同一个 IMMEDIATE 事务里，SQLite 写锁
+  把各单的切换完全串行化，因此切换顺序 == 版本顺序，版本不可能倒退，
+  且回执在切换完成前对外不可见（切换后才查得到该单的成功回执）。
 
 任何 fencing 失败都在改动 current.json 之前拒绝；网关始终只读 current.json。
 """
@@ -34,6 +43,11 @@ from drill import config, configstore, db, lease  # noqa: E402
 
 
 class FenceDenied(Exception):
+    pass
+
+
+class StagingTampered(Exception):
+    """切换前发现暂存正文不属于本单且无法安全重建。"""
     pass
 
 
@@ -63,6 +77,7 @@ class Publisher:
         self.disabled = json.loads(self.run["disabled_json"] or "[]")
         self.pause_at = self.run["pause_at"] or "none"
         self.staging_fd: int | None = None
+        self.staging_inode: int | None = None
         self.bytes_total = 0
         self.bytes_written = 0
 
@@ -181,7 +196,11 @@ class Publisher:
             0o644,
         )
         self.staging_fd = fd
-        self.update(staging_path=str(config.STAGING_PATH))
+        # 记录本单自己创建的暂存 inode：之后即使别的发布 unlink 了这个名字
+        # 并重建新 inode，本单也能在切换前识别出“名字下的正文已不是我的”。
+        self.staging_inode = os.fstat(fd).st_ino
+        self.update(staging_path=str(config.STAGING_PATH),
+                    staging_inode=self.staging_inode)
 
         mid = max(1, len(payload) // 2)
         try:
@@ -229,34 +248,16 @@ class Publisher:
                 "网关仍读取旧 current.json。进程暂停",
             )
 
-        # 5) 提交事务：幂等 + 最终 fencing + 版本号 + 回执
+        # 5) 切换临界区：fencing + 版本 + 防串单校验/重建 + 原子换入 + 回执，
+        #    SQLite IMMEDIATE 写锁与 flock 共同保证切换被全局串行化。
         try:
-            final_cfg, receipt = self.commit_transaction(new_cfg, payload)
+            final_cfg, receipt = self.perform_switch(new_cfg, payload)
         except FenceDenied as exc:
             return self.terminate_run("rejected", "fence_denied", str(exc), level="deny")
+        except StagingTampered as exc:
+            return self.terminate_run("failed", "staging_tampered", str(exc))
 
-        final_bytes = json.dumps(final_cfg, ensure_ascii=False, indent=2).encode("utf-8")
-
-        # 6) 若版本号在提交时被序列化成别的值（并发提交），对齐暂存正文
-        if final_bytes != payload:
-            with open(config.STAGING_PATH, "wb") as f:
-                f.write(final_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-
-        # 7) 原子切换 —— 对网关来说配置在此刻生效
-        os.replace(config.STAGING_PATH, config.CURRENT_PATH)
-        configstore._fsync_dir(config.DATA_DIR)
-        self.con.execute(
-            "UPDATE versions SET applied=1 WHERE version=?", (receipt["version"],)
-        )
-        self.event(
-            "publish_effective",
-            f"current.json 已原子切换到 v{receipt['version']}（请求 {self.request_id}）",
-            level="success",
-        )
-
-        # 8) 暂停点 3：已生效、回执已落库，但还没“回包”
+        # 6) 暂停点 3：已生效、回执已落库，但还没“回包”
         self.update(phase="effective_no_response")
         if self.pause_at == "effective_no_response":
             self.pause_here(
@@ -271,33 +272,90 @@ class Publisher:
         print(f"[publisher {os.getpid()}] DONE v{receipt['version']}", flush=True)
         return 0
 
-    def commit_transaction(self, candidate_cfg: dict[str, Any], payload: bytes):
+    # ---------- 切换临界区 ----------
+
+    def perform_switch(
+        self, candidate_cfg: dict[str, Any], payload: bytes
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """完整的“切换 + 落库”临界区，正常路径返回 (最终配置, 回执)。
+
+        顺序（SQLite 写锁全程持有，期间不暂停）：
+          BEGIN IMMEDIATE
+            → 同号回执回放（不升版、不动文件）
+            → 最终 fencing
+            → 分配下一个版本号
+            → flock 内校验暂存 inode/正文归属，必要时用本单正文重建
+            → os.replace 原子切换 current.json
+            → versions + receipts 同事务写入（回执此刻才对外可见）
+          COMMIT
+        """
         con = self.con
         con.execute("BEGIN IMMEDIATE")
         try:
+            # 5.1 同号回执已存在：直接回放，绝不升版、绝不碰 current.json
             row = con.execute(
                 "SELECT * FROM receipts WHERE request_id=?", (self.request_id,)
             ).fetchone()
             if row is not None:
                 body = json.loads(row["body_json"])
                 con.execute("ROLLBACK")
-                return json.loads(row["body_json"]).get("config", candidate_cfg), body
+                self.update(phase="done", status="done", reason_code="replayed_receipt")
+                self.event(
+                    "publish_replay",
+                    f"同号请求 {self.request_id} 已有回执 v{row['version']}，直接回放，不升版",
+                    level="success",
+                )
+                print(f"[publisher] REPLAY v{row['version']}", flush=True)
+                print("RECEIPT " + json.dumps(body, ensure_ascii=False), flush=True)
+                return body.get("config", candidate_cfg), body
 
+            # 5.2 最终 fencing：暂停期间租约过期 / 被接管都在这里被挡住
             ok, why, _ = lease.fence_check(con, self.holder, self.token)
             if not ok:
-                con.execute("ROLLBACK")
                 raise FenceDenied(why)
 
-            next_v_row = con.execute("SELECT COALESCE(MAX(version), 0) + 1 AS v FROM versions").fetchone()
+            # 5.3 在写锁内分配版本号：切换顺序 == 版本顺序，版本单调不倒退
+            next_v_row = con.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM versions"
+            ).fetchone()
             next_v = int(next_v_row["v"])
             candidate_cfg["version"] = next_v
             candidate_cfg["published_sim"] = db.sim_now(con)
-            cfg_json = json.dumps(candidate_cfg, ensure_ascii=False)
+            payload = json.dumps(candidate_cfg, ensure_ascii=False, indent=2).encode("utf-8")
 
+            # 5.4 flock 临界区：确认暂存仍是“本单的正文”，否则用本单提交内容重建。
+            #     重建后仍对不上 inode 说明有异常写者在抢名字，放弃本次切换。
+            with configstore.switch_lock():
+                live_inode, live_bytes = configstore.staging_identity()
+                if live_inode != self.staging_inode or live_bytes != payload:
+                    self.event(
+                        "staging_rebuilt",
+                        f"切换前发现 staging.json 已不是本单暂存"
+                        f"（记录 inode={self.staging_inode}，当前 inode={live_inode}），"
+                        f"用本单 {self.request_id} 的提交正文重建后再切换",
+                        level="warn",
+                    )
+                    configstore.write_staging_bytes(payload)
+                    check_inode, check_bytes = configstore.staging_identity()
+                    if check_bytes != payload:
+                        raise StagingTampered(
+                            f"暂存重建后仍与本单提交不一致（inode {check_inode}），"
+                            f"为避免串单已中止切换，current.json 未改动"
+                        )
+                    self.staging_inode = check_inode
+                    self.update(staging_inode=check_inode)
+
+                # 5.5 原子切换 —— 对网关来说配置在此刻生效
+                os.replace(config.STAGING_PATH, config.CURRENT_PATH)
+                configstore._fsync_dir(config.DATA_DIR)
+
+            # 5.6 版本与回执在同一事务落库；COMMIT 后外部才能查到该单成功回执，
+            #     而此时 current.json 已经是同一版正文，路由状态/版本头与回执一致。
+            cfg_json = json.dumps(candidate_cfg, ensure_ascii=False)
             now_real = time.time()
             con.execute(
                 "INSERT INTO versions(version, request_id, holder, token, config_json, "
-                "applied, created_sim, created_real) VALUES(?, ?, ?, ?, ?, 0, ?, ?)",
+                "applied, created_sim, created_real) VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
                 (next_v, self.request_id, self.holder, self.token, cfg_json,
                  candidate_cfg["published_sim"], now_real),
             )
@@ -317,8 +375,17 @@ class Publisher:
                  candidate_cfg["published_sim"], now_real),
             )
             con.execute("COMMIT")
+            self.event(
+                "publish_effective",
+                f"current.json 已原子切换到 v{next_v}（请求 {self.request_id}）",
+                level="success",
+            )
             return candidate_cfg, body
         except FenceDenied:
+            con.execute("ROLLBACK")
+            raise
+        except StagingTampered:
+            con.execute("ROLLBACK")
             raise
         except Exception:
             con.execute("ROLLBACK")
@@ -326,8 +393,18 @@ class Publisher:
 
 
 def recover() -> dict[str, Any]:
-    """发布端重启后的恢复：认回租约 / token，补完未落盘的切换，清理失联任务。"""
-    report: dict[str, Any] = {"recovered_runs": [], "pending_switches": [], "lease": None}
+    """发布端重启后的恢复：认回租约 / token，核对版本与卷正文，清理失联任务。
+
+    新状态机下版本与回执在同一事务、且在 os.replace 之后才 COMMIT，因此
+    “库里有版本而文件没换”的窗口只剩一种崩溃形态：replace 已完成、
+    COMMIT 未完成（进程被 SIGKILL / 掉电）。此时 current.json 的版号会
+    高于 SQLite，恢复时以 current.json 为准补录 versions / receipts
+    （recovered=1），保证版本不倒退、同号重发仍能拿回回执。
+    """
+    report: dict[str, Any] = {
+        "recovered_runs": [], "pending_switches": [], "backfilled": [],
+        "skipped_stale": [], "lease": None,
+    }
     with db.session() as con:
         now = db.sim_now(con)
         row = con.execute("SELECT * FROM lease WHERE id=1").fetchone()
@@ -337,21 +414,92 @@ def recover() -> dict[str, Any]:
             d["remaining"] = max(0, d["expires_at"] - now)
             report["lease"] = d
 
-        # 补完“版本/回执已提交、文件切换未完成”的发布
+        # 1) 兼容旧状态机：applied=0 的行按版本升序补切换（单调保护，不回退 current）
         pending = con.execute(
-            "SELECT version, request_id, config_json FROM versions WHERE applied=0"
+            "SELECT version, request_id, holder, token, config_json, created_sim "
+            "FROM versions WHERE applied=0 ORDER BY version"
         ).fetchall()
         for v in pending:
             cfg = json.loads(v["config_json"])
-            configstore.write_current_bytes(
-                json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8")
-            )
+            cur, _ = configstore.load_current()
+            if int(cur.get("version", 0)) >= int(v["version"]):
+                report["skipped_stale"].append(
+                    {"version": v["version"], "request_id": v["request_id"]}
+                )
+            else:
+                configstore.write_current_bytes(
+                    json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8")
+                )
+                report["pending_switches"].append(
+                    {"version": v["version"], "request_id": v["request_id"]}
+                )
             con.execute("UPDATE versions SET applied=1 WHERE version=?", (v["version"],))
-            report["pending_switches"].append(
-                {"version": v["version"], "request_id": v["request_id"]}
+            # 旧行可能已带回执（新代码不会产生这种组合）；没有则补一份恢复回执
+            exists = con.execute(
+                "SELECT 1 FROM receipts WHERE request_id=?", (v["request_id"],)
+            ).fetchone()
+            if exists is None:
+                now_real = time.time()
+                body = {
+                    "request_id": v["request_id"],
+                    "version": int(v["version"]),
+                    "holder": v["holder"],
+                    "token": int(v["token"]),
+                    "config": cfg,
+                    "committed_real": now_real,
+                    "recovered": True,
+                }
+                con.execute(
+                    "INSERT OR IGNORE INTO receipts(request_id, version, holder, token, "
+                    "body_json, recovered, created_sim, created_real) "
+                    "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+                    (v["request_id"], int(v["version"]), v["holder"], int(v["token"]),
+                     json.dumps(body, ensure_ascii=False), v["created_sim"], now_real),
+                )
+
+        # 2) 新状态机的崩溃核对：current.json 比库里新 → 以卷正文回填版本 / 回执
+        current, from_cache = configstore.load_current()
+        cur_v = int(current.get("version", 0))
+        db_v_row = con.execute("SELECT COALESCE(MAX(version), 0) AS v FROM versions").fetchone()
+        db_v = int(db_v_row["v"])
+        if not from_cache and cur_v > db_v:
+            cfg_json = json.dumps(current, ensure_ascii=False)
+            now_real = time.time()
+            sim = int(current.get("published_sim", db.sim_now(con)))
+            request_id = str(current.get("request_id", f"recovered-v{cur_v}"))
+            holder = str(current.get("holder", "unknown"))
+            token = int(current.get("token", 0))
+            con.execute(
+                "INSERT OR IGNORE INTO versions(version, request_id, holder, token, "
+                "config_json, applied, created_sim, created_real) "
+                "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+                (cur_v, request_id, holder, token, cfg_json, sim, now_real),
+            )
+            body = {
+                "request_id": request_id,
+                "version": cur_v,
+                "holder": holder,
+                "token": token,
+                "config": current,
+                "committed_real": now_real,
+                "recovered": True,
+            }
+            con.execute(
+                "INSERT OR IGNORE INTO receipts(request_id, version, holder, token, "
+                "body_json, recovered, created_sim, created_real) "
+                "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+                (request_id, cur_v, holder, token,
+                 json.dumps(body, ensure_ascii=False), sim, now_real),
+            )
+            report["backfilled"].append({"version": cur_v, "request_id": request_id})
+            db.log_event(
+                con, "recover_backfill",
+                f"检测到 current.json v{cur_v} 已切换但事务未提交（崩溃窗口），"
+                f"已按卷正文补录版本与回执（请求 {request_id}）",
+                level="warn", holder=holder, request_id=request_id,
             )
 
-        # 失联的 running/paused 任务：pid 已死就标记 interrupted
+        # 3) 失联的 running/paused 任务：pid 已死就标记 interrupted
         runs = con.execute(
             "SELECT run_id, pid, request_id, holder, phase, status FROM publish_runs "
             "WHERE status IN ('running','paused','queued')"
@@ -377,8 +525,8 @@ def recover() -> dict[str, Any]:
         db.log_event(
             con, "publisher_recover",
             f"发布端恢复完成：租约={row['holder'] if row else '无'} "
-            f"token={row['token'] if row else '-'}，"
-            f"补切换 {len(report['pending_switches'])} 个，"
+            f"token={row['token'] if row else '-'}，卷内 v{cur_v} / 库内 v{db_v}，"
+            f"补切换 {len(report['pending_switches'])} 个，崩溃补录 {len(report['backfilled'])} 个，"
             f"失联任务 {len(report['recovered_runs'])} 个",
             level="success",
             holder=row["holder"] if row else None,

@@ -19,6 +19,7 @@
 | 并发申请只准一个成功 | `BEGIN IMMEDIATE` 事务内“读租约→判定→发 token→写回”，写锁串行化竞争；败者 409 并带持有者 / 期限原因 |
 | 新租约发递增 fencing token | `kv.next_token` 单调递增；只有“无租约 / 旧租约过期后接管”才发新号 |
 | 三个暂停点 | 发布子进程在 ① 暂存写一半且 **fd 不关闭** ② 暂存完整、`os.replace` 前（切换已发起未生效）③ 已 replace 且回执已落库、返回前，把任务置 `paused` 并真实 `SIGSTOP` 自己 |
+| 同一租约多单互不串单 | 每单记录自己打开的暂存 **inode**；切换前在 `flock` 临界区校验 inode+正文归属，被别的发布抢过名字就用本单提交正文重建。两单都暂停、任意恢复顺序，恢复的单只会 `os.replace` **自己的清单** |
 | 过期 + 旧进程暂停时，备用进程连续发布两版 | 推进时钟 → B 申请得 token+1 → B 连续发布 v1、v2，自动化用例完整跑通 |
 | 旧进程恢复后的过期写入被拒绝，配置 / 版号不变 | 恢复后发布端在 SQLite 事务里再次 fencing，旧 token 被拒（`status=rejected`），不写版本 / 回执 / 文件；当前版仍停在 B 的 v2 |
 | 磁盘最多 current + 一份 staging；已删但仍打开也算 | 固定两个正文文件名；新发布先 `unlink staging.json` 再建新 inode。磁盘面板通过 `/proc/<pid>/fd` 真实扫描“`(deleted)` 但仍打开”的幽灵文件、大小和归属，并按唯一 inode 统计占用 |
@@ -51,14 +52,23 @@ Flask（app.py，threaded，单进程；演练台 + 网关 /gw/...）
 关键正确性设计：
 
 1. **fencing 有两道卡**：Flask 接单时预校验一次（快速 409）；发布端子进程在
-   “切换前的提交事务”里用 `BEGIN IMMEDIATE` 再校验一次 holder + token + 模拟期限。
+   “切换前的 `BEGIN IMMEDIATE` 事务”里用写锁再校验一次 holder + token + 模拟期限。
    因此旧进程即使在暂停期间经历了过期和接管，恢复后也过不了第二道卡。
-2. **版本 + 回执一个事务**：`versions` 与 `receipts` 在同一 `IMMEDIATE` 事务提交，
-   然后才 `os.replace(staging, current)`。回执先于“回包暂停点”存在，所以原进程
-   还 `T (stopped)` 时，同号重发就能从 SQLite 拿到原回执。
-3. **崩溃恢复**：若死在“事务已提交、文件还没换”之间，`versions.applied=0`，
-   recover 会用库里的 `config_json` 经 staging 原子补切换。
-4. **磁盘核算不做假账**：Linux 下直接扫 `/proc/[0-9]*/fd/*` 的 readlink 与 fstat，
+2. **切换被全局串行化，版本/回执/文件三者同序**：版本号分配、暂存归属校验、
+   `os.replace`、`versions`+`receipts` 写入在同一个 IMMEDIATE 事务内完成，
+   SQLite 写锁保证切换顺序 == 版本顺序、版本单调不倒退；事务 COMMIT 后外部
+   才查得到该单回执，而此刻 `current.json` 已是同一版正文（路由状态与
+   `X-Config-Version` 头必然和回执一致）。
+3. **暂存按 inode 认主，杜绝串单**：所有发布共用一个 `staging.json` 文件名。
+   每单 `open` 后记录自己的 inode；切换前若发现名字下的 inode/正文已不是本单
+   的（典型场景：两单都在切换前暂停，后启动的单 unlink 并重建了暂存），就在
+   跨进程 `flock`（`var/state/switch.lock`）内用本单提交正文重建后再 replace，
+   绝不把别人的清单换进 `current.json`。
+4. **崩溃恢复按卷正文对账**：若死在“`os.replace` 已完成、事务未 COMMIT”之间，
+   重启恢复发现 `current.json` 版号高于 SQLite，就按卷正文补录 versions/receipts
+   （`recovered=1`），版本不倒退、同号重发仍给原回执；旧库遗留的 `applied=0`
+   行按版本升序补切换并带单调保护，不会把 current 回退。
+5. **磁盘核算不做假账**：Linux 下直接扫 `/proc/[0-9]*/fd/*` 的 readlink 与 fstat，
    `.../staging.json (deleted)` 且能 fstat 到大小的，就是“已删除但仍打开”的 inode。
 
 ---
@@ -70,14 +80,15 @@ app.py                 Flask：页面 / 网关 / 全部演练 API
 drill/config.py        路径、TTL、配额、内置路由（环境变量可覆盖）
 drill/db.py            SQLite schema、连接（WAL/busy_timeout）、模拟时钟、事件
 drill/lease.py         并发安全的 acquire / renew / fence_check
-drill/configstore.py   current.json 播种 / 读取（含 last-good 兜底）
+drill/configstore.py   current.json 播种/读取（last-good 兜底）、switch_lock、暂存读写
 drill/disk.py          卷文件 + /proc 已删打开句柄扫描与唯一 inode 占用
 drill/runner.py        发布子进程拉起 / SIGCONT / SIGKILL / 回收 / 重置 / 恢复
-drill/publisher.py     发布端状态机（可独立成进程：暂停点、fencing、提交、切换）
+drill/publisher.py     发布端状态机（可独立成进程：暂停点、fencing、串行切换、对账恢复）
 templates/index.html   演练页
 static/app.js          原生 JS（轮询、两 worker、任务操作、网关试发）
 static/style.css       暗色控制台样式
-tests/selftest.py      100 项断言的端到端自测（stdlib client，自起真实服务）
+tests/selftest.py      197 项断言的端到端自测（stdlib client，自起真实服务、含硬重启）
+repro/                 串单问题的独立复现 / 人工核对剧本（python -I 运行）
 Dockerfile
 docker-compose.yml
 requirements.txt
@@ -158,6 +169,24 @@ inode，但恢复后一样被 fencing 拒绝）。
 原因含 `write_failed` 与 `[ENOSPC] ...（演练注入）`；网关仍按 current.json 的
 旧完整版响应；故障是一次性的，再发一次即成功。
 
+### D. 同一租约两单串单回归（本次修复的核心场景）
+
+1. 重置；A 申请租约（token=1，不推进时钟，租约始终有效）。
+2. A 第一单只勾 `/api/checkout`，暂停点选 **「切换前暂停（before_switch）」**，
+   发布 → 任务 `paused / before_switch`。
+3. A 第二单勾 `/api/checkout` + `/admin/reload`，同样 **before_switch**，发布 →
+   第二个 `paused / before_switch` 任务。此时两单都查不到回执，网关仍是 v0。
+4. 只点第一单的 **▶ 恢复**：第一单 `done`，回执 v1 的停用清单只有
+   `["/api/checkout"]`；网关试发 `/api/checkout` = 503、`/admin/reload` = **200**，
+   `X-Config-Version` 都是 1，`current.json` 的 request_id 是第一单。
+   （修复前这里会错误地按第二单清单响应：`/admin/reload` 也 503。）
+5. 再恢复第二单：第二单 `done` 并升到 v2，回执是第二单自己的两路由清单，
+   `/admin/reload` 变 503、版本头 2。
+6. 对第一单点 **⟳ 同号重发**：回放原 v1 回执、不升版。
+7. 把暂停点换成 **「暂存写一半（fd 保持打开）」**、并把恢复顺序反过来
+   （先第二单后第一单）再跑一遍，结论相同；事件流里能看到 `staging_rebuilt`
+   （切换前检测到暂存被别的发布抢过 inode，已用本单正文重建）。
+
 ---
 
 ## 6. 实测结果（本仓库交付前真实执行）
@@ -170,28 +199,28 @@ inode，但恢复后一样被 fencing 拒绝）。
 ```text
 $ .venv/bin/python tests/selftest.py
 ...
-全部通过：100 项断言
+全部通过：197 项断言
 ```
 
-  连续 3 轮均全绿。覆盖：网关 200/503/404 与版本头；8 线程并发申请恰一胜 +
-  A/B 并发；续租 / 错 token / 临界过期 / 过期后 token 递增；正常发布；
-  `stage_half` 与 `before_switch` 两条完整接管剧本（T 状态、半写文件、
-  token=2、B 两版、`/proc` 幽灵 inode、恢复被 fencing 拒、版号配置不变、
-  幽灵释放、槽位约束）；生效未回包同号回放、强杀、recover、**SIGKILL 整个
-  Flask 进程组后用同一卷硬重启**仍保留租约 / token / v3 配置 / 回执且同号回放；
-  ENOSPC/EIO 写失败时网关不受影响。
-
-- 用 jsdom 加载真实页面并执行真实 `static/app.js`，对运行中的服务做交互冒烟：
-
-```text
-18/18 DOM checks passed
-```
-
-  包括租约 / token / 勾选框 / 任务 / 回执 / 磁盘渲染，真实点击“同号重发”
-  出现回放提示且不升版、点 +10s 时钟变 t=1010、试发 `/api/checkout`
-  渲染出 `HTTP 503` 与 `route_disabled`，且无 JS 运行时错误。`node --check` 通过。
-
-- `docker-compose.yml` 已用 PyYAML 解析校验（服务 / 端口 / 命名卷 / init 正确）。
+  连续 3 轮均全绿。在原有 100 项断言（网关 200/503/404 与版本头；8 线程并发
+  申请恰一胜 + A/B 并发；续租 / 错 token / 临界过期 / 过期后 token 递增；
+  `stage_half` 与 `before_switch` 两条完整接管剧本；同号回放、强杀、recover、
+  **SIGKILL 整个 Flask 进程组后用同一卷硬重启**；ENOSPC/EIO 写失败网关不受
+  影响）之外，新增 97 项断言覆盖：
+  - **同租约串单回归**：`before_switch` 与 `stage_half` 两个暂停点 × 先 1 后 2 /
+    先 2 后 1 两种恢复顺序，共 4 组；每组核对暂停期无回执、恢复单的回执清单
+    就是它自己提交的清单、`current.json` 的 request_id/停用清单/版号与回执一致、
+    每条路由的状态码与 `X-Config-Version` 与回执相符、第二单恢复必然 +1 版、
+    同号重放不升版、收尾后幽灵 inode 释放且卷内只剩 `current.json`；
+  - **崩溃窗口回填**：人为制造“`os.replace` 已完成、SQLite 事务未 COMMIT”现场，
+    硬重启后按卷正文补录 v2 版本/回执（`recovered=1`），版本不倒退、同号重发
+    回放补录回执、随后的新发布从 v3 单调递增。
+- 独立复现剧本 `repro/cross_order_repro.py`（34 项检查，`python -I` 运行）：
+  修复前稳定复现“第一单发布成功、网关却按第二单清单响应”（3 项失败），
+  修复后全部通过，连续 2 轮全绿；`repro/manual_demo.py` 对真实运行的服务
+  走 HTTP 复核了同一剧本与 ENOSPC 写失败。
+- `node --check static/app.js` 通过；`docker-compose.yml` 已用 PyYAML 解析校验
+  （服务 / 端口 / 命名卷 / init 正确）。
 
 ---
 
@@ -201,8 +230,9 @@ $ .venv/bin/python tests/selftest.py
    实跑，只做了 YAML 校验和 Dockerfile / compose 的静态核对；容器路径
    （`/drill/...`、`/proc` 扫描、SIGSTOP/SIGCONT）均按 Linux 常规环境编写，
    但仍建议在有 Docker 的机器上首跑确认一次。
-2. **没有真实浏览器 / 截图**：前端只通过 jsdom（无布局渲染）+ `node --check`
-   验证；视觉效果与窄屏适配未做像素级检查。
+2. **没有真实浏览器 / 截图**：前端本轮只做了 `node --check` 语法校验，交互逻辑
+   由后端端到端用例覆盖；视觉效果与窄屏适配未做像素级检查（仓库历史上曾用
+   jsdom 做过 DOM 冒烟，本轮沙箱未重装 jsdom）。
 3. Flask 用内置 dev server、**单进程 + threaded** 运行（演练工具定位）。
    子进程句柄表在进程内存里；若用多 worker gunicorn，信号管理会退化到仅靠
    SQLite 中的 pid（状态 / 恢复仍正确，但本仓库没有做多进程句柄共享）。

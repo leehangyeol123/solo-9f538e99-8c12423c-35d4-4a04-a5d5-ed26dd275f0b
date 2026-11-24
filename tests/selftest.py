@@ -29,6 +29,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from drill import config as drill_config, configstore as cs, db as dbtest  # noqa: E402
 PASS_COUNT = 0
 FAILURES: list[str] = []
 
@@ -504,6 +506,194 @@ def test_idempotent_and_restart(s: Server):
     check("startup recovery event recorded", len(recovered_events) >= 1)
 
 
+def test_same_lease_cross_order(s: Server):
+    """同一有效租约两单不同清单、都暂停，恢复后必须各发各的清单（防串单）。"""
+    list1 = ["/api/checkout"]
+    list2 = ["/api/checkout", "/admin/reload"]
+
+    for pause_point in ("before_switch", "stage_half"):
+        for reverse in (False, True):
+            tag = f"{pause_point}/{'先2后1' if reverse else '先1后2'}"
+            print(f"\n[8.{tag}] 同租约串单回归（暂停点 {pause_point}，恢复顺序 {'反向' if reverse else '正向'}）")
+            reset(s)
+            acquire(s, "A")
+            st, d1 = publish(s, "A", 1, f"req-x1-{pause_point}-{reverse}", list1, pause=pause_point)
+            r1 = s.wait_run(d1["run_id"])
+            check(f"[{tag}] order1 paused", r1["status"] == "paused" and r1["phase"] == pause_point)
+            st, d2 = publish(s, "A", 1, f"req-x2-{pause_point}-{reverse}", list2, pause=pause_point)
+            r2 = s.wait_run(d2["run_id"])
+            check(f"[{tag}] order2 paused", r2["status"] == "paused" and r2["phase"] == pause_point)
+
+            # 切换前两单都查不到成功回执；网关仍按 v0
+            st_a, _, _ = s.c.get(f"/api/receipts/req-x1-{pause_point}-{reverse}")
+            st_b, _, _ = s.c.get(f"/api/receipts/req-x2-{pause_point}-{reverse}")
+            check(f"[{tag}] no receipts before switch", st_a == 404 and st_b == 404, f"{st_a}/{st_b}")
+            st, hdr, _ = s.c.get("/gw/api/checkout")
+            check(f"[{tag}] gateway untouched at v0 while paused",
+                  st == 200 and hdr.get("X-Config-Version") == "0", f"{st}/{hdr.get('X-Config-Version')}")
+
+            first, second = (r2, r1) if reverse else (r1, r2)
+            first_list = list2 if reverse else list1
+            second_list = list1 if reverse else list2
+            first_req = first  # run dict
+            s.c.post(f"/api/runs/{first['run_id']}/resume", {})
+            f1 = s.wait_status(first["run_id"], {"done", "rejected", "failed"})
+            check(f"[{tag}] first resumed run done", f1["status"] == "done", f1.get("reason_detail", ""))
+            st, _, rc = s.c.get(f"/api/receipts/{first['request_id']}")
+            v_first = rc["receipt"]["version"]
+            check(f"[{tag}] first receipt carries its own list",
+                  st == 200 and rc["receipt"]["config"]["disabled"] == first_list,
+                  json.dumps(rc["receipt"]["config"].get("disabled"), ensure_ascii=False))
+            cfg = s.c.state()["config"]
+            check(f"[{tag}] current.json matches first receipt (no cross-order)",
+                  cfg["request_id"] == first["request_id"]
+                  and cfg["disabled"] == first_list and cfg["version"] == v_first,
+                  f"{cfg.get('request_id')} {cfg.get('disabled')}")
+            # 版本头/路由状态与回执相符
+            for route in first_list:
+                st, hdr, _ = s.c.get("/gw" + route)
+                check(f"[{tag}] {route} 503 at v{v_first}",
+                      st == 503 and hdr.get("X-Config-Version") == str(v_first), f"{st}/{hdr.get('X-Config-Version')}")
+            for route in [r0["path"] for r0 in drill_config.SEED_ROUTES]:
+                if route not in first_list:
+                    st, hdr, _ = s.c.get("/gw" + route)
+                    check(f"[{tag}] {route} still 200 at v{v_first}",
+                          st == 200 and hdr.get("X-Config-Version") == str(v_first), f"{st}/{hdr.get('X-Config-Version')}")
+
+            # 磁盘槽位：暂停期间也是 current + 至多一份 staging（幽灵 inode 另算）
+            disk = s.c.state()["disk"]
+            check(f"[{tag}] slot invariant with two paused runs",
+                  disk["slot_invariant_ok"], str(disk.get("unexpected_files")))
+
+            s.c.post(f"/api/runs/{second['run_id']}/resume", {})
+            f2 = s.wait_status(second["run_id"], {"done", "rejected", "failed"})
+            check(f"[{tag}] second resumed run done and bumps version",
+                  f2["status"] == "done", f2.get("reason_detail", ""))
+            st, _, rc2 = s.c.get(f"/api/receipts/{second['request_id']}")
+            v_second = rc2["receipt"]["version"]
+            check(f"[{tag}] second receipt is its own list, version +1",
+                  rc2["receipt"]["config"]["disabled"] == second_list and v_second == v_first + 1,
+                  f"v={v_second} {rc2['receipt']['config'].get('disabled')}")
+            cfg = s.c.state()["config"]
+            check(f"[{tag}] current.json now matches second receipt",
+                  cfg["request_id"] == second["request_id"] and cfg["version"] == v_second,
+                  f"{cfg.get('request_id')} v{cfg.get('version')}")
+            for route in second_list:
+                st, hdr, _ = s.c.get("/gw" + route)
+                check(f"[{tag}] after second switch {route} 503 v{v_second}",
+                      st == 503 and hdr.get("X-Config-Version") == str(v_second), f"{st}")
+            # 第一单回执内容不被后来的切换改写（同号重发仍给原回执）
+            st, _, replay = s.c.post("/api/publish", {
+                "holder": "A", "token": 1, "request_id": first["request_id"],
+                "disabled": first_list, "pause_at": "none"})
+            check(f"[{tag}] replay first order returns original receipt, no bump",
+                  st == 200 and replay.get("replayed") and replay["receipt"]["version"] == v_first,
+                  str(replay)[:200])
+            check(f"[{tag}] version unchanged after replay",
+                  max(v["version"] for v in s.c.state()["versions"]) == v_second)
+
+            # 任务全部收尾后幽灵 inode 释放，只剩 current.json 正文
+            deadline = time.time() + 5
+            disk = s.c.state()["disk"]
+            while time.time() < deadline and disk["ghost_files"]:
+                time.sleep(0.1)
+                disk = s.c.state()["disk"]
+            check(f"[{tag}] ghosts released, only current.json remains",
+                  not disk["ghost_files"]
+                  and [f["name"] for f in disk["named_files"] if f["is_body"]] == ["current.json"],
+                  json.dumps(disk["ghost_files"], ensure_ascii=False)[:200])
+
+
+def test_crash_window_backfill(s: Server):
+    """replace 已完成、事务未提交的崩溃窗口：重启后以 current.json 补录版本/回执，
+    版本不倒退，同号重发仍回放；随后新发布继续在该版号之上递增。"""
+    print("\n[9] 崩溃窗口（文件已切换、事务未提交）重启回填，版本不倒退")
+    reset(s)
+    acquire(s, "A")
+    req = "req-crash-window-1"
+    st, d = publish(s, "A", 1, req, ["/api/checkout", "/api/login"], pause="none")
+    r = s.wait_status(d["run_id"], {"done"})
+    check("baseline v1 done", r["status"] == "done")
+
+    # 直接在卷上制造“v2 已切换但库里没有 v2 事务”的崩溃现场：
+    # 用与发布端相同的原子路径写一版 v2，再删库内版本/回执模拟未 COMMIT。
+    # 注意：测试进程自身没有服务子进程的 DRILL_* 环境变量，先把 drill 模块的
+    # 路径指到服务的临时卷，写完立即还原。
+    import contextlib
+    from drill import config as cfgmod, configstore as csmod
+
+    @contextlib.contextmanager
+    def retarget_paths():
+        saved = {
+            "DATA_DIR": cfgmod.DATA_DIR, "STATE_DIR": cfgmod.STATE_DIR,
+            "DB_PATH": cfgmod.DB_PATH, "CURRENT_PATH": cfgmod.CURRENT_PATH,
+            "STAGING_PATH": cfgmod.STAGING_PATH, "LOCK_PATH": csmod._LOCK_PATH,
+        }
+        cfgmod.DATA_DIR = s.data
+        cfgmod.STATE_DIR = s.state_dir
+        cfgmod.DB_PATH = s.state_dir / "drill.db"
+        cfgmod.CURRENT_PATH = s.data / "current.json"
+        cfgmod.STAGING_PATH = s.data / "staging.json"
+        csmod._LOCK_PATH = s.state_dir / "switch.lock"
+        try:
+            yield
+        finally:
+            cfgmod.DATA_DIR = saved["DATA_DIR"]
+            cfgmod.STATE_DIR = saved["STATE_DIR"]
+            cfgmod.DB_PATH = saved["DB_PATH"]
+            cfgmod.CURRENT_PATH = saved["CURRENT_PATH"]
+            cfgmod.STAGING_PATH = saved["STAGING_PATH"]
+            csmod._LOCK_PATH = saved["LOCK_PATH"]
+
+    cfg = s.c.state()["config"]
+    crashed_cfg = dict(cfg)
+    crashed_cfg.update({
+        "version": 2, "request_id": "req-crash-window-2",
+        "holder": "A", "token": 1,
+        "disabled": ["/api/checkout", "/api/login"],
+    })
+    with retarget_paths():
+        cs.write_current_bytes(json.dumps(crashed_cfg, ensure_ascii=False, indent=2).encode("utf-8"))
+        with dbtest.session() as con:
+            con.execute("DELETE FROM receipts WHERE request_id=?", ("req-crash-window-2",))
+            con.execute("DELETE FROM versions WHERE version=2")
+    st, hdr, _ = s.c.get("/gw/api/login")
+    check("disk already at crashed v2 before restart",
+          st == 503 and hdr.get("X-Config-Version") == "2", f"{st}/{hdr.get('X-Config-Version')}")
+
+    s.hard_restart()
+    st, _, _ = s.c.get("/api/health")
+    check("healthy after hard restart", st == 200)
+    st, _, rc = s.c.get("/api/receipts/req-crash-window-2")
+    check("backfilled receipt for crashed v2",
+          st == 200 and rc["receipt"]["version"] == 2 and rc["recovered"] is True, str(rc)[:200])
+    st, hdr, _ = s.c.get("/gw/api/login")
+    check("gateway header matches backfilled v2",
+          st == 503 and hdr.get("X-Config-Version") == "2", f"{st}/{hdr.get('X-Config-Version')}")
+    state = s.c.state()
+    check("db max version caught up to 2 (no regression)",
+          max(v["version"] for v in state["versions"]) == 2)
+    check("lease survived restart",
+          state["lease"] and state["lease"]["holder"] == "A" and state["lease"]["token"] == 1)
+
+    # 同号重发回放补录的原回执，不升版
+    st, _, replay = s.c.post("/api/publish", {
+        "holder": "A", "token": 1, "request_id": "req-crash-window-2",
+        "disabled": ["/api/checkout", "/api/login"], "pause_at": "none"})
+    check("resend of backfilled request replays v2",
+          st == 200 and replay.get("replayed") and replay["receipt"]["version"] == 2, str(replay)[:200])
+
+    # 新的一单必须从 v3 开始，版本单调
+    st, d = publish(s, "A", 1, "req-after-crash", ["/health"], pause="none")
+    r = s.wait_status(d["run_id"], {"done"})
+    check("new publish after crash done -> v3", r["status"] == "done")
+    st, hdr, _ = s.c.get("/gw/health")
+    check("gateway at v3 after recovery",
+          st == 503 and hdr.get("X-Config-Version") == "3", f"{st}/{hdr.get('X-Config-Version')}")
+    st, _, rc = s.c.get("/api/receipts/req-after-crash")
+    check("v3 receipt queryable only after switch", st == 200 and rc["receipt"]["version"] == 3)
+
+
 def test_write_failure(s: Server):
     print("\n[7] 写入故障：ENOSPC / EIO 时网关不受影响，之后可正常发布")
     reset(s)
@@ -548,6 +738,8 @@ def main():
         test_publish_and_503(s)
         _takeover(s, "stage_half")
         _takeover(s, "before_switch")
+        test_same_lease_cross_order(s)
+        test_crash_window_backfill(s)
         test_idempotent_and_restart(s)
         test_write_failure(s)
     except Exception:

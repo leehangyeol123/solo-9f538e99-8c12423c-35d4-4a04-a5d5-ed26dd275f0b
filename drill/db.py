@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS publish_runs (
     bytes_total  INTEGER,
     bytes_written INTEGER,
     staging_path TEXT,
+    staging_inode INTEGER,                  -- 本任务自己打开的暂存 inode，切换前据此防串单
     log_path     TEXT,
     created_sim  INTEGER NOT NULL,
     started_real REAL NOT NULL,
@@ -124,6 +125,10 @@ def init_db() -> None:
     config.ensure_dirs()
     with session() as con:
         con.executescript(SCHEMA)
+        # 旧库迁移：补 staging_inode 列（新库 CREATE TABLE 已包含）
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(publish_runs)")}
+        if "staging_inode" not in cols:
+            con.execute("ALTER TABLE publish_runs ADD COLUMN staging_inode INTEGER")
         con.execute(
             "INSERT OR IGNORE INTO kv(k, v) VALUES('sim_now', ?)",
             (str(config.START_NOW),),
